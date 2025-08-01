@@ -3,9 +3,10 @@ import "@layerzerolabs/toolbox-hardhat";
 import { EndpointId } from '@layerzerolabs/lz-definitions'
 import { vars } from "hardhat/config";
 import "hardhat-deploy";
+import "@nomiclabs/hardhat-ethers";
 import "./task/task.ts";
 
-const accounts = vars.get("ADMIN_PRIVATE_KEY");
+const accounts = vars.get("ADMIN_WALLET_PRIVATE_KEY");
 
 const config: HardhatUserConfig = {
   solidity: {

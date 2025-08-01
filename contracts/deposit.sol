@@ -2,132 +2,223 @@
 pragma solidity ^0.8.22;
 
 import "@layerzerolabs/oapp-evm/contracts/oapp/OApp.sol";
-import "@layerzerolabs/oft-evm/contracts/interfaces/IOFT.sol";
 import { OAppOptionsType3 } from "@layerzerolabs/oapp-evm/contracts/oapp/libs/OAppOptionsType3.sol";
 import { Origin, MessagingFee } from "@layerzerolabs/oapp-evm/contracts/oapp/OApp.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
+interface IPayfundsRouter02 {
+    function swapExactTokensForTokens(
+        uint amountIn,
+        uint amountOutMin,
+        address[] calldata path,
+        address to,
+        uint deadline
+    ) external returns (uint[] memory amounts);
+    
+    function getAmountsOut(
+        uint amountIn,
+        address[] calldata path
+    ) external view returns (uint[] memory amounts);
+}
 
-contract DepositOApp is OApp, OAppOptionsType3 {
-    // The ERC20 token this contract will manage.
-    // This should be the same token contract address on both chains.
-    IERC20 public immutable token;
-    uint16 public constant SEND = 1;
+contract SimpleCrossChainRouter is OApp, OAppOptionsType3 {
+    uint16 public constant SWAP = 1;
+    
+    IPayfundsRouter02 public immutable dexRouter;
+    address public immutable stablecoin;
 
-    event TokensDeposited(
-        address indexed from,
-        uint256 amount
+    event CrossChainSwapInitiated(
+        address indexed sender,
+        uint32 destinationEid,
+        address recipient,
+        address sourceToken,
+        address destinationToken,
+        uint256 amountIn,
+        uint256 stableAmount
     );
-    event TokensReleased(address indexed to, uint256 amount);
+
+    event CrossChainSwapCompleted(
+        address indexed recipient,
+        address destinationToken,
+        uint256 stableAmount,
+        uint256 amountOut
+    );
 
     constructor(
         address _endpoint,
         address _owner,
-        address _token
+        address _dexRouter,
+        address _stablecoin
     ) OApp(_endpoint, _owner) Ownable(_owner) {
-        token = IERC20(_token);
+        dexRouter = IPayfundsRouter02(_dexRouter);
+        stablecoin = _stablecoin;
     }
 
     /**
-     * @notice Quotes the fee for bridging tokens to a destination chain.
-     * @param _dstEid The destination chain's endpoint ID.
-     * @param _toAddress The recipient's address on the destination chain.
-     * @param _amount The amount of tokens to bridge.
-     * @param _options The LayerZero execution options.
-     * @param _payInLzToken A boolean indicating if the fee is paid in ZRO token.
-     * @return fee The messaging fee structure.
+     * @notice Quote fee for cross-chain swap - SAME AS DEPOSIT OAPP
      */
-    function quoteBridge(
+    function quoteCrossChainSwap(
         uint32 _dstEid,
-        address _toAddress,
-        uint256 _amount,
+        address _recipient,
+        address _destinationToken,
+        uint256 _stableAmount,
+        uint256 _amountOutMin,
         bytes calldata _options,
         bool _payInLzToken
     ) public view returns (MessagingFee memory fee) {
-        // Encode the message payload to accurately quote the gas cost.
-
-        bytes memory combinedOptions = combineOptions(_dstEid, SEND, _options);
-        bytes memory message = abi.encode(_toAddress, _amount);
-        fee = _quote(
-            _dstEid,
-            message,
-            combinedOptions,
-            _payInLzToken
-        );
+        bytes memory message = abi.encode(_recipient, _destinationToken, _stableAmount, _amountOutMin);
+        bytes memory combinedOptions = combineOptions(_dstEid, SWAP, _options);
+        fee = _quote(_dstEid, message, combinedOptions, _payInLzToken);
     }
 
     /**
-     * @notice User deposits tokens and sends a message to release them on the destination chain.
-     * @dev The user must first approve this contract to spend their tokens.
-     * @param _dstEid The destination chain's endpoint ID.
-     * @param _toAddress The recipient's address on the destination chain.
-     * @param _amount The amount of tokens to deposit and bridge.
-     * @param _options The LayerZero execution options (e.g., for gas airdrop).
+     * @notice Cross-chain swap - SIMPLIFIED LIKE DEPOSIT OAPP
+     * 1. Swap source token -> stablecoin locally
+     * 2. Send single LayerZero message with stablecoins + instructions
      */
-    function bridge(
-        uint32 _dstEid,
-        address _toAddress,
-        uint256 _amount,
+    function crossChainSwap(
+        uint32 _destinationEid,
+        address _recipient,
+        address _sourceToken,
+        address _destinationToken,
+        uint256 _amountIn,
+        uint256 _amountOutMin,
         bytes calldata _options
     ) external payable {
-        require(_amount > 0, "Amount must be greater than zero");
+        require(_amountIn > 0, "Amount must be greater than zero");
 
-        // 1. Pull the tokens from the user into this contract (locking them).
-        IERC20(token).transferFrom(msg.sender, address(this), _amount);
+        // 1. Take user's source tokens
+        IERC20(_sourceToken).transferFrom(msg.sender, address(this), _amountIn);
 
-        // 2. Prepare the cross-chain message payload.
-        //    This payload contains the crucial information for the destination chain.
-        bytes memory message = abi.encode(_toAddress, _amount);
-        bytes memory combinedOptions = combineOptions(_dstEid, SEND, _options);
+        // 2. Swap source token -> stablecoin locally
+        IERC20(_sourceToken).approve(address(dexRouter), _amountIn);
 
-        // 3. Send the message via LayerZero.
+        address[] memory path = new address[](2);
+        path[0] = _sourceToken;
+        path[1] = stablecoin;
+
+        uint[] memory amounts = dexRouter.swapExactTokensForTokens(
+            _amountIn,
+            0, // Accept any amount of stablecoins
+            path,
+            address(this), // Keep stablecoins in this contract
+            block.timestamp + 1200
+        );
+
+        uint256 stableAmount = amounts[amounts.length - 1];
+
+        // 3. Send LayerZero message with stablecoins + swap instructions
+        bytes memory message = abi.encode(_recipient, _destinationToken, stableAmount, _amountOutMin);
+        bytes memory combinedOptions = combineOptions(_destinationEid, SWAP, _options);
+
         _lzSend(
-            _dstEid,
+            _destinationEid,
             message,
             combinedOptions,
             MessagingFee(msg.value, 0), // Pay with native gas, not ZRO
-            payable(msg.sender) // Refund excess gas to the caller
+            payable(msg.sender) // Refund excess gas to caller
         );
 
-        emit TokensDeposited(msg.sender, _amount);
+        emit CrossChainSwapInitiated(
+            msg.sender,
+            _destinationEid,
+            _recipient,
+            _sourceToken,
+            _destinationToken,
+            _amountIn,
+            stableAmount
+        );
     }
 
     /**
-     * @dev Internal function called by the LayerZero endpoint when a message is received.
+     * @notice Receive LayerZero message and execute destination swap
+     * SAME PATTERN AS DEPOSIT OAPP
      */
     function _lzReceive(
-        Origin calldata, // _origin is unused
-        bytes32, // _guid is unused
+        Origin calldata,
+        bytes32,
         bytes calldata _message,
-        address, // _executor is unused
-        bytes calldata // _extraData is unused
+        address,
+        bytes calldata
     ) internal override {
-        // 1. Decode the message payload to get the recipient and amount.
-        (address to, uint256 amount) = abi.decode(
-            _message,
-            (address, uint256)
-        );
+        // Decode the swap instructions
+        (address recipient, address destinationToken, uint256 stableAmount, uint256 amountOutMin) = 
+            abi.decode(_message, (address, address, uint256, uint256));
 
-        // 2. Execute the token release logic.
-        _releaseTokens(to, amount);
+        // Execute the destination swap
+        _performDestinationSwap(recipient, destinationToken, stableAmount, amountOutMin);
     }
 
     /**
-     * @dev Internal function to release tokens to the recipient.
-     * @param _to The address to receive the tokens.
-     * @param _amount The amount of tokens to send.
+     * @notice Perform the destination chain swap
      */
-    function _releaseTokens(address _to, uint256 _amount) internal {
-        require(_to != address(0), "Invalid address");
-        require(
-            token.balanceOf(address(this)) >= _amount,
-            "Insufficient funds to release"
-        );
+    function _performDestinationSwap(
+        address _recipient,
+        address _destinationToken,
+        uint256 _stableAmount,
+        uint256 _amountOutMin
+    ) internal {
+        require(_recipient != address(0), "Invalid recipient");
+        require(_stableAmount > 0, "Invalid amount");
+        
+        // Check if we have enough stablecoins
+        uint256 stablecoinBalance = IERC20(stablecoin).balanceOf(address(this));
+        require(stablecoinBalance >= _stableAmount, "Insufficient stablecoin balance");
 
-        // Transfer tokens from this contract's balance to the final recipient.
-        token.transfer(_to, _amount);
+        // If destination token is stablecoin, just transfer directly
+        if (_destinationToken == stablecoin) {
+            IERC20(stablecoin).transfer(_recipient, _stableAmount);
+            emit CrossChainSwapCompleted(_recipient, _destinationToken, _stableAmount, _stableAmount);
+            return;
+        }
 
-        emit TokensReleased(_to, _amount);
+        // Otherwise, swap stablecoin -> destination token
+        IERC20(stablecoin).approve(address(dexRouter), _stableAmount);
+
+        address[] memory path = new address[](2);
+        path[0] = stablecoin;
+        path[1] = _destinationToken;
+
+        try dexRouter.swapExactTokensForTokens(
+            _stableAmount,
+            _amountOutMin,
+            path,
+            _recipient,
+            block.timestamp + 1200
+        ) returns (uint[] memory amounts) {
+            uint256 amountOut = amounts[amounts.length - 1];
+            emit CrossChainSwapCompleted(_recipient, _destinationToken, _stableAmount, amountOut);
+        } catch {
+            // If swap fails, send stablecoins to recipient
+            IERC20(stablecoin).transfer(_recipient, _stableAmount);
+            emit CrossChainSwapCompleted(_recipient, stablecoin, _stableAmount, _stableAmount);
+        }
     }
+
+    /**
+     * @notice Estimate swap output (for UI/frontend)
+     */
+    function estimateSwapOutput(
+        address _sourceToken,
+        uint256 _amountIn
+    ) external view returns (uint256 stableAmount) {
+        address[] memory path = new address[](2);
+        path[0] = _sourceToken;
+        path[1] = stablecoin;
+
+        uint[] memory amounts = dexRouter.getAmountsOut(_amountIn, path);
+        stableAmount = amounts[amounts.length - 1];
+    }
+
+    // Emergency functions
+    function withdrawToken(IERC20 _token, address _to, uint256 _amount) external onlyOwner {
+        _token.transfer(_to, _amount);
+    }
+
+    function withdrawNative(address payable _to, uint256 _amount) external onlyOwner {
+        _to.transfer(_amount);
+    }
+
+    receive() external payable {}
 }
